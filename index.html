@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mac mini 风扇控制</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page:       #f9f9f7;
+    --surface:    #fcfcfb;
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --muted:      #898781;
+    --grid:       #e1e0d9;
+    --baseline:   #c3c2b7;
+    --border:     rgba(11,11,11,0.10);
+    --temp:       #2a78d6;   /* 系列1 蓝 */
+    --rpm:        #eb6834;   /* 系列2 橙 */
+    --watt:       #1baf7a;   /* 系列3 青 */
+    --good:       #0ca30c;
+    --warning:    #fab219;
+    --serious:    #ec835a;
+    --critical:   #d03b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page:     #0d0d0d;
+      --surface:  #1a1a19;
+      --ink:      #ffffff;
+      --ink-2:    #c3c2b7;
+      --muted:    #898781;
+      --grid:     #2c2c2a;
+      --baseline: #383835;
+      --border:   rgba(255,255,255,0.10);
+      --temp:     #3987e5;
+      --rpm:      #d95926;
+      --watt:     #199e70;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--page); color: var(--ink);
+    padding: 24px; max-width: 920px; margin: 0 auto;
+  }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 20px; }
+  h1 { font-size: 20px; font-weight: 650; }
+  #conn { font-size: 13px; color: var(--muted); }
+  #quit { margin-left: auto; }
+  .banner {
+    display: none; background: var(--surface); border: 1px solid var(--border);
+    border-left: 3px solid var(--serious); border-radius: 8px;
+    padding: 10px 14px; font-size: 13px; color: var(--ink-2); margin-bottom: 16px;
+  }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; }
+  .tile .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .tile .value { font-size: 26px; font-weight: 650; line-height: 1.1; }
+  .tile .value small { font-size: 13px; font-weight: 500; color: var(--ink-2); }
+  .tile .sub { font-size: 12px; color: var(--ink-2); margin-top: 4px; display: flex; align-items: center; gap: 5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 16px;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .row + .row { margin-top: 10px; }
+  .label { font-size: 13px; color: var(--muted); margin-right: 2px; }
+  button, .btn {
+    font: inherit; font-size: 13px; padding: 7px 14px; border-radius: 8px;
+    border: 1px solid var(--border); background: transparent; color: var(--ink);
+    cursor: pointer; text-decoration: none; display: inline-block;
+  }
+  button:hover, .btn:hover { background: var(--grid); }
+  button.active { background: var(--ink); color: var(--page); border-color: var(--ink); }
+  button.danger { border-color: var(--critical); color: var(--critical); }
+  button.danger:hover { background: var(--critical); color: #fff; }
+  #manualRow { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 220px; }
+  input[type=range] { flex: 1; accent-color: var(--rpm); }
+  input[type=number] {
+    font: inherit; font-size: 13px; width: 64px; padding: 5px 7px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: transparent; color: var(--ink);
+  }
+  #manualVal { font-size: 13px; color: var(--ink-2); min-width: 76px; font-variant-numeric: tabular-nums; }
+  .chart-card { padding-bottom: 8px; position: relative; }
+  .chart-card h2, .card h2 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin-bottom: 8px; }
+  .chart-card svg { display: block; width: 100%; height: 150px; }
+  .tooltip {
+    position: absolute; pointer-events: none; display: none;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 9px; font-size: 12px; color: var(--ink);
+    box-shadow: 0 2px 8px rgba(0,0,0,0.15); white-space: nowrap; z-index: 2;
+  }
+  .tooltip .t { color: var(--muted); }
+  #curveEditor { display: none; }
+  #curveEditor.open { display: block; }
+  #curvePts { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+  .cpt { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); }
+  .cpt button { padding: 3px 9px; font-size: 12px; }
+  #curvePreview { width: 100%; height: 130px; display: block; margin-top: 8px; }
+  #curveErr { color: var(--critical); font-size: 12px; }
+  details.card summary { font-size: 13px; font-weight: 600; color: var(--ink-2); cursor: pointer; }
+  #sensorTable { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+  #sensorTable td { padding: 4px 8px; border-top: 1px solid var(--grid); color: var(--ink-2); }
+  #sensorTable td:last-child { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink); }
+  #sensorTable .hot { color: var(--critical); font-weight: 600; }
+  label.ck { font-size: 13px; color: var(--ink-2); display: flex; align-items: center; gap: 6px; }
+  footer { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mac mini 风扇控制</h1>
+  <span id="conn">连接中…</span>
+  <button id="quit">退出并恢复自动</button>
+</header>
+
+<div class="banner" id="rootBanner">⚠ 服务器未以 root 运行——只能查看，无法控制风扇。请通过桌面「风扇控制.command」重新启动。</div>
+<div class="banner" id="errBanner"></div>
+
+<div class="tiles">
+  <div class="tile">
+    <div class="label">最高温度</div>
+    <div class="value" id="tempVal">–<small> °C</small></div>
+    <div class="sub"><span class="dot" id="tempDot"></span><span id="tempZone">–</span></div>
+  </div>
+  <div class="tile">
+    <div class="label">当前转速</div>
+    <div class="value" id="rpmVal">–<small> rpm</small></div>
+    <div class="sub" id="rpmRange">范围 – ~ –</div>
+  </div>
+  <div class="tile">
+    <div class="label">控制状态</div>
+    <div class="value" id="modeVal" style="font-size:19px">–</div>
+    <div class="sub" id="targetSub">–</div>
+  </div>
+  <div class="tile">
+    <div class="label">CPU 功耗</div>
+    <div class="value" id="wattVal">–<small> W</small></div>
+    <div class="sub" id="freqSub">P簇 – MHz</div>
+  </div>
+  <div class="tile">
+    <div class="label">散热压力（降频）</div>
+    <div class="value" id="presVal" style="font-size:19px">–</div>
+    <div class="sub"><span class="dot" id="presDot"></span><span id="presSub">–</span></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <span class="label">曲线</span>
+    <button data-mode="performance">性能</button>
+    <button data-mode="aggressive">激进</button>
+    <button data-mode="balanced">均衡</button>
+    <button data-mode="quiet">安静</button>
+    <button data-mode="custom">自定义</button>
+    <button data-mode="auto">系统自动</button>
+    <button id="editCurve">编辑曲线 ▾</button>
+    <div id="manualRow">
+      <button data-mode="manual">手动</button>
+      <input type="range" id="manualRpm" min="1000" max="4900" step="100" value="2000">
+      <span id="manualVal">2000 rpm</span>
+    </div>
+  </div>
+  <div id="curveEditor">
+    <div id="curvePts"></div>
+    <div class="row">
+      <button id="addPt">＋加点</button>
+      <button id="saveCurve">保存并启用自定义曲线</button>
+      <span class="label">转速填 0 = 该温度以下不强制（交还系统或用底速）</span>
+      <span id="curveErr"></span>
+    </div>
+    <svg id="curvePreview" viewBox="0 0 800 130" preserveAspectRatio="none"></svg>
+  </div>
+  <div class="row">
+    <span class="label">常驻底速</span>
+    <input type="range" id="baseRpm" min="0" max="4900" step="100" value="0" style="flex:1;min-width:180px;accent-color:var(--temp)">
+    <span id="baseVal" style="font-size:13px;color:var(--ink-2);min-width:150px;font-variant-numeric:tabular-nums">关（低温交还系统）</span>
+  </div>
+  <div class="row">
+    <span class="label">工具</span>
+    <button id="stressBtn">烤机测试 60s</button>
+    <label class="ck"><input type="checkbox" id="notifyOn"> 过热通知 ≥</label>
+    <input type="number" id="notifyTemp" min="60" max="110" value="95"> <span class="label">°C</span>
+    <label class="ck"><input type="checkbox" id="autostart"> 开机自启（下次开机生效）</label>
+    <a class="btn" href="/api/export" download>导出 CSV</a>
+  </div>
+</div>
+
+<div class="card chart-card">
+  <h2>温度（°C，近 20 分钟）</h2>
+  <svg id="tempChart" viewBox="0 0 800 150" preserveAspectRatio="none"></svg>
+  <div class="tooltip" id="tempTip"></div>
+</div>
+<div class="card chart-card">
+  <h2>风扇转速（rpm，近 20 分钟）</h2>
+  <svg id="rpmChart" viewBox="0 0 800 150" preserveAspectRatio="none"></svg>
+  <div class="tooltip" id="rpmTip"></div>
+</div>
+<div class="card chart-card" id="wattCard" style="display:none">
+  <h2>CPU 功耗（W，近 20 分钟）</h2>
+  <svg id="wattChart" viewBox="0 0 800 150" preserveAspectRatio="none"></svg>
+  <div class="tooltip" id="wattTip"></div>
+</div>
+
+<details class="card" id="sensorPanel">
+  <summary>全部温度传感器</summary>
+  <table id="sensorTable"></table>
+</details>
+
+<footer>本页面只在本机 127.0.0.1 可见 · 关闭服务任意方式退出均会恢复系统自动控制 · 历史保留约 3 小时，导出 CSV 获取全量</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const MODES = { performance: "性能曲线", quiet: "安静曲线", balanced: "均衡曲线", aggressive: "激进曲线", custom: "自定义曲线", auto: "系统自动", manual: "手动" };
+const PRESSURE = {
+  Nominal:  { label: "正常 ✓",   zh: "无降频",   c: "--good" },
+  Moderate: { label: "中等 ⚠",   zh: "轻度降频", c: "--warning" },
+  Heavy:    { label: "严重 ⚠",   zh: "明显降频", c: "--serious" },
+  Trapping: { label: "危险 ✕",   zh: "重度降频", c: "--critical" },
+  Sleeping: { label: "危险 ✕",   zh: "过热保护", c: "--critical" },
+};
+let cur = null;
+let editorOpen = false;
+let editPts = null;   // 编辑器中的点（未保存）
+
+function zone(t) {
+  if (t < 65)  return { label: "正常 ✓", color: css("--good") };
+  if (t < 80)  return { label: "偏热 ⚠", color: css("--warning") };
+  if (t < 95)  return { label: "高温 ⚠", color: css("--serious") };
+  return { label: "危险 ✕", color: css("--critical") };
+}
+
+// —— 单系列折线图：hairline 网格 + 2px 线 + 十字线 tooltip ——
+function drawChart(svgId, tipId, pts, lo, hi, unit, color, decimals) {
+  const svg = $(svgId), W = 800, H = 150, padL = 34, padR = 6, padT = 8, padB = 16;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const n = pts.length;
+  const x = i => padL + (n <= 1 ? iw : i / (n - 1) * iw);
+  const y = v => padT + ih - (Math.min(Math.max(v, lo), hi) - lo) / (hi - lo) * ih;
+  let g = "";
+  for (let k = 0; k <= 4; k++) {
+    const v = lo + (hi - lo) * k / 4, yy = y(v);
+    g += `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="${css("--grid")}" stroke-width="1"/>`;
+    g += `<text x="${padL - 5}" y="${yy + 3.5}" text-anchor="end" font-size="10" fill="${css("--muted")}">${Math.round(v)}</text>`;
+  }
+  g += `<line x1="${padL}" y1="${padT + ih}" x2="${W - padR}" y2="${padT + ih}" stroke="${css("--baseline")}" stroke-width="1"/>`;
+  if (n > 1) {
+    const path = pts.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
+    g += `<path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`;
+  }
+  g += `<line id="${svgId}-cross" y1="${padT}" y2="${padT + ih}" stroke="${css("--baseline")}" stroke-width="1" visibility="hidden"/>`;
+  g += `<circle id="${svgId}-dotm" r="3.5" fill="${color}" stroke="${css("--surface")}" stroke-width="2" visibility="hidden"/>`;
+  svg.innerHTML = g;
+
+  svg.onmousemove = e => {
+    if (!n) return;
+    const r = svg.getBoundingClientRect();
+    const mx = (e.clientX - r.left) / r.width * W;
+    const i = Math.max(0, Math.min(n - 1, Math.round((mx - padL) / iw * (n - 1))));
+    const p = pts[i], cx = x(i), cy = y(p.v);
+    $(svgId + "-cross").setAttribute("x1", cx);
+    $(svgId + "-cross").setAttribute("x2", cx);
+    $(svgId + "-cross").setAttribute("visibility", "visible");
+    const dot = $(svgId + "-dotm");
+    dot.setAttribute("cx", cx); dot.setAttribute("cy", cy); dot.setAttribute("visibility", "visible");
+    const d = new Date(p.ts * 1000), tip = $(tipId);
+    const hh = String(d.getHours()).padStart(2, "0"), mm = String(d.getMinutes()).padStart(2, "0"), ss = String(d.getSeconds()).padStart(2, "0");
+    tip.innerHTML = `<span class="t">${hh}:${mm}:${ss}</span> &nbsp;<b>${p.v.toFixed(decimals)}</b> ${unit}`;
+    tip.style.display = "block";
+    const px = cx / W * r.width;
+    tip.style.left = Math.min(px + 12, r.width - tip.offsetWidth - 4) + "px";
+    tip.style.top = (cy / H * r.height + 20) + "px";
+  };
+  svg.onmouseleave = () => {
+    $(tipId).style.display = "none";
+    ["-cross", "-dotm"].forEach(s => { const el = $(svgId + s); if (el) el.setAttribute("visibility", "hidden"); });
+  };
+}
+
+// —— 曲线编辑器 ——
+function renderEditor() {
+  if (!editPts) editPts = (cur ? cur.custom_curve : [[50,1500],[60,2500],[72,3600],[82,4900]]).map(p => [...p]);
+  const box = $("curvePts");
+  box.innerHTML = "";
+  editPts.forEach((p, i) => {
+    const row = document.createElement("div");
+    row.className = "cpt";
+    row.innerHTML = `温度 <input type="number" min="25" max="110" value="${p[0]}" data-i="${i}" data-k="0"> °C →
+      转速 <input type="number" min="0" max="4900" step="100" value="${p[1]}" data-i="${i}" data-k="1"> rpm
+      ${editPts.length > 2 ? `<button data-del="${i}">删除</button>` : ""}`;
+    box.appendChild(row);
+  });
+  box.querySelectorAll("input").forEach(inp => inp.onchange = () => {
+    editPts[+inp.dataset.i][+inp.dataset.k] = +inp.value;
+    drawCurvePreview();
+  });
+  box.querySelectorAll("button[data-del]").forEach(b => b.onclick = () => {
+    editPts.splice(+b.dataset.del, 1); renderEditor(); drawCurvePreview();
+  });
+  drawCurvePreview();
+}
+
+function interp(curve, t) {
+  if (t <= curve[0][0]) return 0;
+  if (t >= curve[curve.length-1][0]) return curve[curve.length-1][1];
+  for (let i = 0; i < curve.length - 1; i++) {
+    const [t1, p1] = curve[i], [t2, p2] = curve[i+1];
+    if (t >= t1 && t < t2) return p1 + (p2 - p1) * (t - t1) / (t2 - t1);
+  }
+  return 0;
+}
+
+function drawCurvePreview() {
+  const svg = $("curvePreview"), W = 800, H = 130, padL = 40, padR = 10, padT = 8, padB = 18;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const T0 = 30, T1 = 105, RMAX = 4900;
+  const x = t => padL + (Math.min(Math.max(t, T0), T1) - T0) / (T1 - T0) * iw;
+  const y = p => padT + ih - Math.min(p, RMAX) / RMAX * ih;
+  let g = "";
+  for (let k = 0; k <= 4; k++) {
+    const p = Math.round(k * RMAX / 4), yy = y(p);
+    g += `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="${css("--grid")}"/>`;
+    g += `<text x="${padL - 5}" y="${yy + 3.5}" text-anchor="end" font-size="10" fill="${css("--muted")}">${p}</text>`;
+  }
+  for (let t = 30; t <= 100; t += 10)
+    g += `<text x="${x(t)}" y="${H - 4}" text-anchor="middle" font-size="10" fill="${css("--muted")}">${t}°</text>`;
+  const pts = [...editPts].sort((a, b) => a[0] - b[0]);
+  const path = pts.map((p, i) => `${i ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join("");
+  g += `<path d="${path}" fill="none" stroke="${css("--temp")}" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+  pts.forEach(p => { g += `<circle cx="${x(p[0])}" cy="${y(p[1])}" r="4" fill="${css("--temp")}" stroke="${css("--surface")}" stroke-width="2"/>`; });
+  if (cur && cur.temp != null) {
+    const opRpm = Math.max(interp(pts, cur.temp), cur.base_rpm || 0);
+    const opY = y(opRpm);
+    g += `<circle cx="${x(cur.temp)}" cy="${opY}" r="5" fill="none" stroke="${css("--rpm")}" stroke-width="2"/>`;
+    g += `<text x="${x(cur.temp) + 8}" y="${Math.max(opY - 6, 12)}" font-size="10" fill="${css("--ink-2")}">当前 ${cur.temp.toFixed(0)}°C → ${opRpm ? Math.round(opRpm) + "rpm" : "自动"}</text>`;
+  }
+  svg.innerHTML = g;
+}
+
+// —— 渲染 ——
+function render(s) {
+  cur = s;
+  $("conn").textContent = "已连接";
+  $("rootBanner").style.display = s.is_root ? "none" : "block";
+  $("errBanner").style.display = s.error ? "block" : "none";
+  $("errBanner").textContent = s.error ? "⚠ " + s.error : "";
+
+  if (s.temp != null) {
+    $("tempVal").innerHTML = s.temp.toFixed(1) + "<small> °C</small>";
+    const z = zone(s.temp);
+    $("tempDot").style.background = z.color;
+    $("tempZone").textContent = z.label;
+  }
+  const f = s.fan || {};
+  if (f.actual != null) $("rpmVal").innerHTML = Math.round(f.actual) + "<small> rpm</small>";
+  if (f.min != null) {
+    $("rpmRange").textContent = `范围 ${Math.round(f.min)} ~ ${Math.round(f.max)}`;
+    $("manualRpm").min = Math.round(f.min); $("manualRpm").max = Math.round(f.max);
+    $("baseRpm").max = Math.round(f.max);
+  }
+  $("modeVal").textContent = MODES[s.mode] || s.mode;
+
+  const stressLeft = s.stress_until ? Math.max(0, Math.round(s.stress_until - s.now)) : 0;
+  $("targetSub").textContent = stressLeft ? `烤机中，剩余 ${stressLeft}s` :
+    s.forced ? `强制目标 ${s.target_rpm || Math.round(f.target || 0)} rpm` : "系统接管中（安静区）";
+  $("stressBtn").textContent = stressLeft ? `停止烤机（${stressLeft}s）` : "烤机测试 60s";
+  $("stressBtn").classList.toggle("danger", !!stressLeft);
+
+  const m = s.metrics || {};
+  if (m.watts != null) $("wattVal").innerHTML = m.watts.toFixed(1) + "<small> W</small>";
+  $("freqSub").textContent = m.p_freq ? `P簇 ${m.p_freq} MHz · E簇 ${m.e_freq || "–"} MHz` : (s.is_root ? "采样中…" : "需要 root");
+  const pr = PRESSURE[m.pressure];
+  $("presVal").textContent = pr ? pr.zh : (s.is_root ? "采样中…" : "需要 root");
+  $("presDot").style.background = pr ? css(pr.c) : "transparent";
+  $("presSub").textContent = pr ? pr.label : "–";
+
+  document.querySelectorAll("button[data-mode]").forEach(b =>
+    b.classList.toggle("active", b.dataset.mode === s.mode));
+  if (document.activeElement !== $("notifyTemp")) $("notifyTemp").value = s.notify_temp;
+  $("notifyOn").checked = !!s.notify_enabled;
+  $("autostart").checked = !!s.autostart;
+  if (document.activeElement !== $("baseRpm")) {
+    $("baseRpm").value = s.base_rpm || 0;
+    $("baseVal").textContent = s.base_rpm ? `${s.base_rpm} rpm 常驻` : "关（低温交还系统）";
+  }
+
+  const hist = s.history || [];
+  drawChart("tempChart", "tempTip", hist.filter(h => h[1] != null).map(h => ({ ts: h[0], v: h[1] })),
+    40, 105, "°C", css("--temp"), 1);
+  drawChart("rpmChart", "rpmTip", hist.filter(h => h[2] != null).map(h => ({ ts: h[0], v: h[2] })),
+    0, 5000, "rpm", css("--rpm"), 0);
+  const watts = hist.filter(h => h[3] != null).map(h => ({ ts: h[0], v: h[3] }));
+  $("wattCard").style.display = watts.length > 1 ? "block" : "none";
+  if (watts.length > 1) {
+    const peak = Math.max(10, Math.ceil(Math.max(...watts.map(p => p.v)) * 1.15 / 5) * 5);
+    drawChart("wattChart", "wattTip", watts, 0, peak, "W", css("--watt"), 1);
+  }
+  if (editorOpen) drawCurvePreview();
+}
+
+async function api(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/status");
+    render(await r.json());
+  } catch {
+    $("conn").textContent = "连接断开（服务已退出？）";
+  }
+}
+
+// —— 事件 ——
+document.querySelectorAll("button[data-mode]").forEach(b =>
+  b.onclick = async () => {
+    await api("/api/mode", b.dataset.mode === "manual"
+      ? { mode: "manual", rpm: +$("manualRpm").value } : { mode: b.dataset.mode });
+    poll();
+  });
+
+$("manualRpm").oninput = () => { $("manualVal").textContent = $("manualRpm").value + " rpm"; };
+$("manualRpm").onchange = () => { if (cur && cur.mode === "manual") api("/api/mode", { mode: "manual", rpm: +$("manualRpm").value }).then(poll); };
+
+$("editCurve").onclick = () => {
+  editorOpen = !editorOpen;
+  $("curveEditor").classList.toggle("open", editorOpen);
+  $("editCurve").textContent = editorOpen ? "收起编辑器 ▴" : "编辑曲线 ▾";
+  if (editorOpen) renderEditor();
+};
+$("addPt").onclick = () => {
+  if (editPts.length >= 8) return;
+  const last = editPts[editPts.length - 1];
+  editPts.push([Math.min(110, last[0] + 5), Math.min(4900, last[1] + 400)]);
+  renderEditor();
+};
+$("baseRpm").oninput = () => {
+  const v = +$("baseRpm").value;
+  $("baseVal").textContent = v ? `${v} rpm 常驻` : "关（低温交还系统）";
+};
+$("baseRpm").onchange = () => api("/api/base", { rpm: +$("baseRpm").value }).then(poll);
+$("saveCurve").onclick = async () => {
+  editPts.sort((a, b) => a[0] - b[0]);
+  const r = await api("/api/curve", { curve: editPts });
+  if (r.error) { $("curveErr").textContent = r.error; return; }
+  $("curveErr").textContent = "";
+  await api("/api/mode", { mode: "custom" });
+  poll();
+};
+
+$("stressBtn").onclick = async () => {
+  const running = cur && cur.stress_until && cur.stress_until > cur.now;
+  await api("/api/stress", running ? { action: "stop" } : { action: "start", seconds: 60 });
+  poll();
+};
+$("notifyOn").onchange = () => api("/api/notify", { enabled: $("notifyOn").checked });
+$("notifyTemp").onchange = () => api("/api/notify", { temp: +$("notifyTemp").value });
+$("autostart").onchange = async () => {
+  const r = await api("/api/autostart", { enable: $("autostart").checked });
+  if (r.error) { alert("设置失败: " + r.error); poll(); }
+};
+
+// —— 传感器面板 ——
+let sensorTimer = null;
+async function loadSensors() {
+  try {
+    const r = await fetch("/api/sensors");
+    const { sensors } = await r.json();
+    $("sensorTable").innerHTML = sensors.map(([k, v]) =>
+      `<tr><td>${k}</td><td class="${v >= 90 ? "hot" : ""}">${v.toFixed(1)} °C</td></tr>`).join("");
+  } catch {}
+}
+$("sensorPanel").addEventListener("toggle", () => {
+  if ($("sensorPanel").open) { loadSensors(); sensorTimer = setInterval(loadSensors, 5000); }
+  else clearInterval(sensorTimer);
+});
+
+$("quit").onclick = async () => {
+  if (!confirm("退出风扇控制服务并恢复系统自动控制？")) return;
+  await fetch("/api/quit", { method: "POST" }).catch(() => {});
+  $("conn").textContent = "服务已退出，风扇已恢复系统自动控制";
+};
+
+poll();
+setInterval(poll, 3000);
+</script>
+</body>
+</html>
