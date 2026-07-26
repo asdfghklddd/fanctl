@@ -3,3 +3,5 @@ config.json
 __pycache__/
 *.pyc
 .DS_Store
+history.csv
+history.csv.1

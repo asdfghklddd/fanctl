@@ -1,5 +1,7 @@
 # fanctl
 
+[![CI](https://github.com/asdfghklddd/fanctl/actions/workflows/ci.yml/badge.svg)](https://github.com/asdfghklddd/fanctl/actions/workflows/ci.yml)
+
 **Take back control of your Mac's fan.** A zero-dependency fan controller for Apple Silicon Macs with a local web dashboard, custom fan curves in real RPM, and performance monitoring (CPU power, cluster frequencies, thermal-pressure/throttling state).
 
 [中文文档 / Chinese README](README.zh-CN.md)
@@ -12,7 +14,10 @@ macOS keeps Apple Silicon fans near minimum RPM until the die is nearly at its t
 - **Fan curves in real RPM** — four presets (performance / aggressive / balanced / quiet) plus a visual custom-curve editor (2–8 points, temperature → RPM)
 - **Base RPM floor** — keep the fan at e.g. 1800 rpm even when cool, so heat never accumulates ("I don't care about quiet, I care about performance")
 - **Stress test button** — 60 s all-core load to validate your curve, with live charts
-- **Overheat notifications**, **CSV export** (~3 h history), **all-sensor panel**, **boot autostart** (LaunchDaemon), **config persistence**
+- **Overheat notifications**, **CSV export**, **all-sensor panel**, **boot autostart** (LaunchDaemon), **config persistence**
+- **Bilingual UI** — English / 中文, auto-detected with a manual toggle
+- **Persistent history** — samples survive restarts (CSV on disk with size rotation)
+- **Engineered for stability** — sensor-key caching (~2 ms polls instead of ~190 ms full SMC enumeration), EMA temperature smoothing so transient spikes don't kick the fan, hysteresis + RPM deadband against oscillation, Host-header validation against DNS-rebinding attacks on the local API
 - **Fail-safe by design** — see [Safety](#safety)
 
 ## Requirements

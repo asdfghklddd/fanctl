@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build SMC helper
+        run: make
+      - name: Python syntax
+        run: python3 -m py_compile fan_server.py
+      - name: Unit tests
+        run: python3 -m unittest discover -v tests
+      - name: Shell syntax
+        run: bash -n fan_curve.sh && bash -n fanctl.command

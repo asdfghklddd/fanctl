@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <IOKit/IOKitLib.h>
+#include <sys/stat.h>
 
 #define KERNEL_INDEX_SMC 2
 #define SMC_CMD_READ_BYTES 5
@@ -134,12 +135,15 @@ static int fan_count(void) {
     return (int)n;
 }
 
-// 遍历全部键，对 Tp*/Tg*/Tc* 且值合理的取最大值
-static double max_temp(int verbose) {
+#define KEY_CACHE "/tmp/fanctl_sensor_keys"
+#define MAX_SENSORS 512
+
+// 遍历全部键（约数千次 IOKit 调用，~190ms），把命中的传感器键写入缓存
+static int enumerate_sensors(char keys[][5]) {
     double count;
     if (read_val("#KEY", &count) != 0) return -1;
-    double best = -1;
-    for (UInt32 i = 0; i < (UInt32)count; i++) {
+    int n = 0;
+    for (UInt32 i = 0; i < (UInt32)count && n < MAX_SENSORS; i++) {
         SMCKeyData in = {0}, out = {0};
         in.data8 = SMC_CMD_READ_INDEX;
         in.data32 = i;
@@ -150,8 +154,57 @@ static double max_temp(int verbose) {
         double v;
         if (read_val(ks, &v) != 0) continue;
         if (v < 5.0 || v > 125.0) continue; // 过滤无效值
-        if (verbose) printf("%s = %.1f\n", ks, v);
+        memcpy(keys[n++], ks, 5);
+    }
+    FILE *f = fopen(KEY_CACHE, "w");
+    if (f) {
+        for (int i = 0; i < n; i++) fprintf(f, "%s\n", keys[i]);
+        fclose(f);
+        chmod(KEY_CACHE, 0644);
+    }
+    return n;
+}
+
+static int load_cached_keys(char keys[][5]) {
+    FILE *f = fopen(KEY_CACHE, "r");
+    if (!f) return -1;
+    int n = 0;
+    char line[16];
+    while (n < MAX_SENSORS && fgets(line, sizeof(line), f)) {
+        if (strlen(line) >= 4) {
+            memcpy(keys[n], line, 4);
+            keys[n][4] = 0;
+            n++;
+        }
+    }
+    fclose(f);
+    return n > 0 ? n : -1;
+}
+
+// 取所有温度传感器最大值；非 verbose 时优先用键缓存（~2ms），缓存失效则重新枚举
+static double max_temp(int verbose) {
+    char keys[MAX_SENSORS][5];
+    int n = -1;
+    if (!verbose) n = load_cached_keys(keys);
+    if (n < 0) n = enumerate_sensors(keys);
+    if (n < 0) return -1;
+    double best = -1;
+    int valid = 0;
+    for (int i = 0; i < n; i++) {
+        double v;
+        if (read_val(keys[i], &v) != 0) continue;
+        if (v < 5.0 || v > 125.0) continue;
+        valid++;
+        if (verbose) printf("%s = %.1f\n", keys[i], v);
         if (v > best) best = v;
+    }
+    // 缓存里的键大量失效（如系统更新后键位变化）则重新枚举一次
+    if (!verbose && valid < n / 2) {
+        n = enumerate_sensors(keys);
+        for (int i = 0; i < n; i++) {
+            double v;
+            if (read_val(keys[i], &v) == 0 && v >= 5.0 && v <= 125.0 && v > best) best = v;
+        }
     }
     return best;
 }

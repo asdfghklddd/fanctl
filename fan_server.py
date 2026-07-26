@@ -19,7 +19,7 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 SMC = os.path.join(DIR, "smc_fan")
@@ -75,20 +75,63 @@ shutdown_event = threading.Event()
 stress_procs = []
 last_notify = [0.0]
 
+HISTORY_PATH = os.path.join(DIR, "history.csv")
+HISTORY_ROTATE_BYTES = 8 * 1024 * 1024   # 超过 8MB 轮转，保留一份 .1 备份
+
+
+def load_history():
+    """启动时恢复最近的历史采样（只取尾部 HISTORY_LEN 条）。"""
+    try:
+        with open(HISTORY_PATH) as f:
+            lines = f.readlines()[-HISTORY_LEN:]
+        for line in lines:
+            parts = line.rstrip("\n").split(",")
+            if len(parts) != 5:
+                continue
+            try:
+                ts = int(parts[0])
+                temp = float(parts[1]) if parts[1] else None
+                rpm = float(parts[2]) if parts[2] else None
+                watts = float(parts[3]) if parts[3] else None
+                pres = parts[4] or None
+                history.append((ts, temp, rpm, watts, pres))
+            except ValueError:
+                continue
+        if history:
+            log(f"已恢复 {len(history)} 条历史采样")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"历史恢复失败（忽略）: {e}")
+
+
+def append_history(row):
+    try:
+        if os.path.exists(HISTORY_PATH) and os.path.getsize(HISTORY_PATH) > HISTORY_ROTATE_BYTES:
+            os.replace(HISTORY_PATH, HISTORY_PATH + ".1")
+        with open(HISTORY_PATH, "a") as f:
+            f.write(",".join("" if v is None else str(v) for v in row) + "\n")
+    except Exception:
+        pass
+
 CONFIG_KEYS = ("mode", "manual_rpm", "custom_curve", "base_rpm", "notify_temp", "notify_enabled")
 
 
 # ---------- 配置持久化 ----------
 
+def migrate_curve(curve):
+    """旧版曲线是 [温度, 百分比]，全部数值 ≤100 时按百分比迁移为 rpm。"""
+    if curve and all(p <= 100 for _, p in curve):
+        return [[t, 0 if p <= 0 else round(1000 + 3900 * p / 100)] for t, p in curve]
+    return curve
+
+
 def load_config():
     try:
         with open(CONFIG_PATH) as f:
             cfg = json.load(f)
-        # 旧版曲线是 [温度, 百分比]，全部数值 ≤100 时按百分比迁移为 rpm
-        curve = cfg.get("custom_curve")
-        if curve and all(p <= 100 for _, p in curve):
-            cfg["custom_curve"] = [[t, 0 if p <= 0 else round(1000 + 3900 * p / 100)]
-                                   for t, p in curve]
+        if "custom_curve" in cfg:
+            cfg["custom_curve"] = migrate_curve(cfg["custom_curve"])
         with state_lock:
             for k in CONFIG_KEYS:
                 if k in cfg:
@@ -361,14 +404,20 @@ def set_autostart(enable):
 
 # ---------- 控制循环 ----------
 
+EMA_ALPHA = 0.5   # 温度平滑系数：控制决策用平滑值防止尖峰抖动，显示/历史仍用原始值
+
+
 def control_loop():
     fan = read_fan()
     fan_min = int(fan.get("min", 1000))
     fan_max = int(fan.get("max", 4900))
     last_rpm = 0
+    ema = None
     while not shutdown_event.is_set():
         temp = read_temp()
         fan = read_fan()
+        if temp is not None:
+            ema = temp if ema is None else EMA_ALPHA * temp + (1 - EMA_ALPHA) * ema
         with state_lock:
             mode = state["mode"]
             manual_rpm = state["manual_rpm"]
@@ -379,8 +428,10 @@ def control_loop():
             state["temp"] = temp
             state["fan"] = fan
         if temp is not None:
-            history.append((int(time.time()), temp, fan.get("actual"),
-                            metrics.get("watts"), metrics.get("pressure")))
+            row = (int(time.time()), temp, fan.get("actual"),
+                   metrics.get("watts"), metrics.get("pressure"))
+            history.append(row)
+            append_history(row)
         maybe_notify(temp)
         if stress_until and time.time() >= stress_until:
             stop_stress()
@@ -397,11 +448,11 @@ def control_loop():
             if forced:
                 set_auto()
                 last_rpm = 0
-        elif curve and temp is not None:
-            curve_rpm = interpolate(curve, temp)
+        elif curve and ema is not None:
+            curve_rpm = interpolate(curve, ema)
             effective = max(curve_rpm, base_rpm)   # 常驻底速兜底
             if effective <= 0:
-                if forced and temp < curve[0][0] - TEMP_HYST:
+                if forced and ema < curve[0][0] - TEMP_HYST:
                     set_auto()
                     last_rpm = 0
             else:
@@ -419,6 +470,19 @@ def control_loop():
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def _host_ok(self):
+        # 防 DNS rebinding：恶意网页把自己的域名解析到 127.0.0.1 后脚本调本地 API，
+        # 但浏览器发出的 Host 头会是攻击者域名，据此拒绝
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        return host in ("127.0.0.1", "localhost", "[::1]", "::1")
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok and not self._host_ok():
+            self.send_error(403, "Forbidden: bad Host header")
+            return False
+        return ok
 
     def _send(self, code, body, ctype="application/json", headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
@@ -563,6 +627,7 @@ def main():
         FAN_MAX_RPM = int(hw["max"])
 
     load_config()
+    load_history()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, shutdown)
     atexit.register(set_auto)
