@@ -563,7 +563,7 @@ $("sensorPanel").addEventListener("toggle", () => {
 
 $("quit").onclick = async () => {
   if (!confirm(t("confirmQuit"))) return;
-  await fetch("/api/quit", { method: "POST" }).catch(() => {});
+  await api("/api/quit", {}).catch(() => {});
   $("conn").textContent = t("connQuit");
 };
 

@@ -66,6 +66,8 @@ Fan control is the *safe* direction of intervention — this tool can only make 
 
 ## HTTP API
 
+All POST endpoints accept a JSON object and require `Content-Type: application/json`.
+
 | Endpoint | Method | Body / Notes |
 |---|---|---|
 | `/api/status` | GET | full state + last 300 samples |
@@ -77,7 +79,7 @@ Fan control is the *safe* direction of intervention — this tool can only make 
 | `/api/autostart` | POST | `{"enable": true}` installs a LaunchDaemon (takes effect next boot) |
 | `/api/sensors` | GET | all temperature sensors |
 | `/api/export` | GET | CSV of full history (~3 h) |
-| `/api/quit` | POST | restore auto control and exit |
+| `/api/quit` | POST | `{}` — restore auto control and exit |
 
 ## Uninstall
 

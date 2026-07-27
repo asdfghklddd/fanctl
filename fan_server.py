@@ -14,10 +14,12 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 VERSION = "1.1.0"
 
@@ -42,6 +44,8 @@ HISTORY_LEN = 2700       # 约 3 小时（4 秒/点）
 CHART_POINTS = 300       # 图表只取最近 300 点
 NOTIFY_COOLDOWN = 300    # 通知最短间隔（秒）
 STRESS_MAX_SEC = 300
+TEMP_FAILURE_LIMIT = 3
+MAX_REQUEST_BYTES = 64 * 1024
 
 # 曲线点为 [温度°C, 转速rpm]；转速 0 表示该温度以下不强制（交还系统或用常驻底速）
 FAN_MAX_RPM = 4900
@@ -74,6 +78,7 @@ history = deque(maxlen=HISTORY_LEN)   # (ts, temp, actual_rpm, watts, pressure)
 shutdown_event = threading.Event()
 stress_procs = []
 last_notify = [0.0]
+config_write_lock = threading.Lock()
 
 HISTORY_PATH = os.path.join(DIR, "history.csv")
 HISTORY_ROTATE_BYTES = 8 * 1024 * 1024   # 超过 8MB 轮转，保留一份 .1 备份
@@ -126,12 +131,43 @@ def migrate_curve(curve):
     return curve
 
 
+def validate_config(cfg):
+    """只接受控制循环能安全消费的配置类型和范围。"""
+    if not isinstance(cfg, dict):
+        raise ValueError("配置根节点应为对象")
+    clean = {}
+    if "mode" in cfg:
+        if cfg["mode"] not in ("auto", "manual", "custom", *PRESETS):
+            raise ValueError(f"未知模式: {cfg['mode']}")
+        clean["mode"] = cfg["mode"]
+    for key in ("manual_rpm", "base_rpm"):
+        if key in cfg:
+            value = cfg[key]
+            if type(value) is not int or not 0 <= value <= FAN_MAX_RPM:
+                raise ValueError(f"{key} 需为 0~{FAN_MAX_RPM} 的整数")
+            clean[key] = value
+    if "custom_curve" in cfg:
+        curve = migrate_curve(cfg["custom_curve"])
+        err = validate_curve(curve)
+        if err:
+            raise ValueError(f"custom_curve: {err}")
+        clean["custom_curve"] = [[float(t), float(p)] for t, p in curve]
+    if "notify_temp" in cfg:
+        value = cfg["notify_temp"]
+        if type(value) is not int or not 60 <= value <= 110:
+            raise ValueError("notify_temp 需为 60~110 的整数")
+        clean["notify_temp"] = value
+    if "notify_enabled" in cfg:
+        if type(cfg["notify_enabled"]) is not bool:
+            raise ValueError("notify_enabled 应为布尔值")
+        clean["notify_enabled"] = cfg["notify_enabled"]
+    return clean
+
+
 def load_config():
     try:
         with open(CONFIG_PATH) as f:
-            cfg = json.load(f)
-        if "custom_curve" in cfg:
-            cfg["custom_curve"] = migrate_curve(cfg["custom_curve"])
+            cfg = validate_config(json.load(f))
         with state_lock:
             for k in CONFIG_KEYS:
                 if k in cfg:
@@ -144,13 +180,31 @@ def load_config():
 
 
 def save_config():
+    tmp_path = None
     try:
         with state_lock:
             cfg = {k: state[k] for k in CONFIG_KEYS}
-        with open(CONFIG_PATH, "w") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        with config_write_lock:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=os.path.dirname(CONFIG_PATH),
+                prefix=".fanctl-config-", delete=False
+            ) as f:
+                tmp_path = f.name
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, CONFIG_PATH)
+            tmp_path = None
     except Exception as e:
         log(f"配置保存失败: {e}")
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
 
 
 # ---------- SMC 底层 ----------
@@ -405,6 +459,7 @@ def set_autostart(enable):
 # ---------- 控制循环 ----------
 
 EMA_ALPHA = 0.5   # 温度平滑系数：控制决策用平滑值防止尖峰抖动，显示/历史仍用原始值
+SENSOR_FAILURE_ERROR = "温度传感器连续读取失败，已恢复系统自动控制"
 
 
 def control_loop():
@@ -413,12 +468,20 @@ def control_loop():
     fan_max = int(fan.get("max", 4900))
     last_rpm = 0
     ema = None
+    temp_failures = 0
+    fail_safe_active = False
     while not shutdown_event.is_set():
         temp = read_temp()
         fan = read_fan()
         if temp is not None:
+            temp_failures = 0
+            fail_safe_active = False
             ema = temp if ema is None else EMA_ALPHA * temp + (1 - EMA_ALPHA) * ema
+        else:
+            temp_failures += 1
         with state_lock:
+            if fan.get("mode") is not None:
+                state["forced"] = bool(fan["mode"])
             mode = state["mode"]
             manual_rpm = state["manual_rpm"]
             base_rpm = state["base_rpm"]
@@ -427,6 +490,8 @@ def control_loop():
             stress_until = state["stress_until"]
             state["temp"] = temp
             state["fan"] = fan
+            if temp is not None and state["error"] == SENSOR_FAILURE_ERROR:
+                state["error"] = None
         if temp is not None:
             row = (int(time.time()), temp, fan.get("actual"),
                    metrics.get("watts"), metrics.get("pressure"))
@@ -439,7 +504,15 @@ def control_loop():
 
         target = 0
         curve = active_curve(mode)
-        if mode == "manual":
+        if temp_failures >= TEMP_FAILURE_LIMIT:
+            if not fail_safe_active or forced:
+                if set_auto():
+                    fail_safe_active = True
+                    with state_lock:
+                        state["error"] = SENSOR_FAILURE_ERROR
+                    log(SENSOR_FAILURE_ERROR)
+            last_rpm = 0
+        elif mode == "manual":
             target = max(fan_min, min(fan_max, manual_rpm))
             if not forced or abs(target - last_rpm) >= 1:
                 if set_rpm(target):
@@ -448,7 +521,7 @@ def control_loop():
             if forced:
                 set_auto()
                 last_rpm = 0
-        elif curve and ema is not None:
+        elif curve and temp is not None and ema is not None:
             curve_rpm = interpolate(curve, ema)
             effective = max(curve_rpm, base_rpm)   # 常驻底速兜底
             if effective <= 0:
@@ -477,6 +550,18 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").split(":")[0].lower()
         return host in ("127.0.0.1", "localhost", "[::1]", "::1")
 
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            parsed = urlsplit(origin)
+            return (parsed.scheme == "http"
+                    and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                    and parsed.port == self.server.server_port)
+        except ValueError:
+            return False
+
     def parse_request(self):
         ok = super().parse_request()
         if ok and not self._host_ok():
@@ -493,6 +578,32 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def _read_json_body(self):
+        if not self._origin_ok():
+            self._send(403, {"error": "forbidden origin"})
+            return None
+        ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send(415, {"error": "content-type must be application/json"})
+            return None
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            self._send(400, {"error": "bad content-length"})
+            return None
+        if not 0 <= length <= MAX_REQUEST_BYTES:
+            self._send(413, {"error": "request body too large"})
+            return None
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send(400, {"error": "bad json"})
+            return None
+        if not isinstance(body, dict):
+            self._send(400, {"error": "json body must be an object"})
+            return None
+        return body
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
@@ -524,20 +635,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
-            return self._send(400, {"error": "bad json"})
+        body = self._read_json_body()
+        if body is None:
+            return
 
         if self.path == "/api/mode":
             mode = body.get("mode")
             if mode not in ("auto", "manual", "custom", *PRESETS):
                 return self._send(400, {"error": f"unknown mode: {mode}"})
+            manual_rpm = None
+            if mode == "manual" and "rpm" in body:
+                try:
+                    manual_rpm = int(body["rpm"])
+                except (TypeError, ValueError):
+                    return self._send(400, {"error": "rpm 应为整数"})
+                if not 0 <= manual_rpm <= FAN_MAX_RPM:
+                    return self._send(400, {"error": f"转速需在 0~{FAN_MAX_RPM} 之间"})
             with state_lock:
                 state["mode"] = mode
-                if mode == "manual" and "rpm" in body:
-                    state["manual_rpm"] = int(body["rpm"])
+                if manual_rpm is not None:
+                    state["manual_rpm"] = manual_rpm
             if mode == "auto":
                 set_auto()
             save_config()
@@ -566,18 +683,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "base_rpm": rpm})
 
         elif self.path == "/api/notify":
+            try:
+                notify_temp = int(body["temp"]) if "temp" in body else None
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "temp 应为整数"})
+            if "enabled" in body and type(body["enabled"]) is not bool:
+                return self._send(400, {"error": "enabled 应为布尔值"})
             with state_lock:
-                if "temp" in body:
-                    state["notify_temp"] = max(60, min(110, int(body["temp"])))
+                if notify_temp is not None:
+                    state["notify_temp"] = max(60, min(110, notify_temp))
                 if "enabled" in body:
-                    state["notify_enabled"] = bool(body["enabled"])
+                    state["notify_enabled"] = body["enabled"]
             save_config()
             self._send(200, {"ok": True})
 
         elif self.path == "/api/stress":
             action = body.get("action")
             if action == "start":
-                sec = max(10, min(STRESS_MAX_SEC, int(body.get("seconds", 60))))
+                try:
+                    sec = max(10, min(STRESS_MAX_SEC, int(body.get("seconds", 60))))
+                except (TypeError, ValueError):
+                    return self._send(400, {"error": "seconds 应为整数"})
                 start_stress(sec)
                 self._send(200, {"ok": True, "seconds": sec})
             elif action == "stop":
@@ -587,7 +713,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "action: start|stop"})
 
         elif self.path == "/api/autostart":
-            err = set_autostart(bool(body.get("enable")))
+            if type(body.get("enable")) is not bool:
+                return self._send(400, {"error": "enable 应为布尔值"})
+            err = set_autostart(body["enable"])
             if err:
                 return self._send(400, {"error": err})
             self._send(200, {"ok": True, "autostart": autostart_enabled()})
