@@ -199,7 +199,7 @@ static double max_temp(int verbose) {
         if (v > best) best = v;
     }
     // 缓存里的键大量失效（如系统更新后键位变化）则重新枚举一次
-    if (!verbose && valid < n / 2) {
+    if (!verbose && valid * 2 < n) {
         n = enumerate_sensors(keys);
         for (int i = 0; i < n; i++) {
             double v;
@@ -238,6 +238,7 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "set") == 0 && argc >= 3) {
         double rpm = atof(argv[2]);
         int n = fan_count();
+        if (n <= 0) { fprintf(stderr, "error: no fans found\n"); return 1; }
         for (int f = 0; f < n; f++) {
             char kmn[5], kmx[5], kmd[5], ktg[5];
             snprintf(kmn, 5, "F%dMn", f); snprintf(kmx, 5, "F%dMx", f);
@@ -253,6 +254,7 @@ int main(int argc, char **argv) {
         }
     } else if (strcmp(cmd, "auto") == 0) {
         int n = fan_count();
+        if (n <= 0) { fprintf(stderr, "error: no fans found\n"); return 1; }
         for (int f = 0; f < n; f++) {
             char kmd[5]; snprintf(kmd, 5, "F%dMd", f);
             if (write_val(kmd, 0) != 0) return 1;
